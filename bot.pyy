@@ -1,0 +1,170 @@
+import os, asyncio, logging, sqlite3
+from datetime import datetime
+from aiohttp import web
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+
+# === 1. СОЗЛАМАЛАР ===
+BOT_TOKEN = 9111970919:AAFJ-dVL4bt1a4i2ov-DqnLx3xxufKvYKh4
+ADMIN_ID = 8390187319
+WEBAPP_URL = "https://railway.app"
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+
+conn = sqlite3.connect("shop.db", check_same_thread=False)
+cursor = conn.cursor()
+cursor.executescript("""
+CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, full_name TEXT, username TEXT, balance INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, username TEXT, product TEXT, amount INTEGER, cost INTEGER, profit INTEGER, status TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+INSERT OR IGNORE INTO settings VALUES ('stars_stock','1000'), ('star_price','230'), ('star_cost','195'), ('card_number','8600 0000 0000 0000');
+""")
+conn.commit()
+
+async def handle_index(request):
+    return web.FileResponse("index.html")
+
+async def handle_init(request):
+    uid = int(request.query.get("user_id", 0))
+    cursor.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
+    r = cursor.fetchone()
+    cursor.execute("SELECT value FROM settings WHERE key='star_price'")
+    p = int(cursor.fetchone()[0])
+    cursor.execute("SELECT value FROM settings WHERE key='card_number'")
+    c = cursor.fetchone()[0]
+    return web.json_response({"balance": r[0] if r else 0, "star_price": p, "card": c})
+
+async def handle_admin_api(request):
+    cursor.execute("SELECT COUNT(*) FROM users")
+    u = cursor.fetchone()[0]
+    cursor.execute("SELECT COALESCE(SUM(amount),0), COALESCE(SUM(cost),0), COALESCE(SUM(profit),0), COUNT(*) FROM orders")
+    rev, cost, prof, cnt = cursor.fetchone()
+    cursor.execute("SELECT value FROM settings WHERE key='stars_stock'")
+    st = cursor.fetchone()[0]
+    cursor.execute("SELECT * FROM orders ORDER BY id DESC LIMIT 10")
+    return web.json_response({"users": u, "revenue": rev, "cost": cost, "profit": prof, "orders_count": cnt, "stock": st, "orders": cursor.fetchall()})
+
+async def handle_buy(request):
+    d = await request.json()
+    uid, target, stars = int(d["user_id"]), d["target"], int(d["stars"])
+    cursor.execute("SELECT value FROM settings WHERE key='star_price'")
+    price = int(cursor.fetchone()[0])
+    cursor.execute("SELECT value FROM settings WHERE key='star_cost'")
+    cost_p = int(cursor.fetchone()[0])
+    total, t_cost = stars * price, stars * cost_p
+    profit = total - t_cost
+    cursor.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
+    r = cursor.fetchone()
+    if not r or r[0] < total:
+        return web.json_response({"ok": False, "message": "❌ Balansingizda mablag' yetarli emas!"})
+    cursor.execute("UPDATE users SET balance = balance - ? WHERE user_id=?", (total, uid))
+    cursor.execute("UPDATE settings SET value = CAST(value AS INTEGER) - ? WHERE key='stars_stock'", (stars,))
+    cursor.execute("INSERT INTO orders (user_id,username,product,amount,cost,profit,status,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                   (uid, target, f"{stars} Stars", total, t_cost, profit, "Yangi", datetime.now().strftime("%Y-%m-%d %H:%M")))
+    conn.commit()
+    await bot.send_message(ADMIN_ID, f"🛒 <b>Yangi buyurtma!</b>\n👤 {target}\n⭐ {stars} Stars · <b>{total:,} so'm</b>\n📈 Sof foyda: <b>+{profit:,} so'm</b>", parse_mode="HTML")
+    return web.json_response({"ok": True, "message": "✅ Buyurtma qabul qilindi!"})
+
+class AdminStates(StatesGroup):
+    add_id = State()
+    add_amt = State()
+    bc = State()
+    stars = State()
+
+@dp.message(Command("start"))
+async def cmd_start(m: types.Message):
+    cursor.execute("INSERT OR IGNORE INTO users VALUES (?,?,?,0)", (m.from_user.id, m.from_user.full_name, m.from_user.username or ""))
+    conn.commit()
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🛍 Do'konni ochish", web_app=WebAppInfo(url=WEBAPP_URL))]])
+    await m.answer(f"👋 Assalomu alaykum, <b>{m.from_user.first_name}</b>!\n<b>Dilshod Stars Shop</b> botiga xush kelibsiz 👇", reply_markup=kb, parse_mode="HTML")
+
+@dp.message(Command("admin"))
+async def cmd_admin(m: types.Message):
+    if m.from_user.id != ADMIN_ID: return
+    cursor.execute("SELECT value FROM settings WHERE key='stars_stock'")
+    st = cursor.fetchone()[0]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🛠 Admin panelni ochish", web_app=WebAppInfo(url=f"{WEBAPP_URL}/admin"))],
+        [InlineKeyboardButton(text="💲 Pul qo'shish", callback_data="add_money")],
+        [InlineKeyboardButton(text="📢 Hammaga xabar yuborish", callback_data="broadcast")],
+        [InlineKeyboardButton(text=f"⭐ Botga Stars qo'shish ({st})", callback_data="add_stars")]
+    ])
+    await m.answer("🛠 <b>Admin panel</b>\nDepozitlar, buyurtmalar va statistika.", reply_markup=kb, parse_mode="HTML")
+
+@dp.callback_query(F.data == "add_money")
+async def cb_m(c: types.CallbackQuery, state: FSMContext):
+    await c.message.answer("👤 Foydalanuvchi ID raqamini kiriting:")
+    await state.set_state(AdminStates.add_id)
+    await c.answer()
+
+@dp.message(AdminStates.add_id)
+async def s_id(m: types.Message, state: FSMContext):
+    if not m.text.isdigit(): return await m.answer("❌ Faqat raqam kiriting:")
+    await state.update_data(tid=int(m.text))
+    await m.answer("💵 Summani kiriting (so'mda):")
+    await state.set_state(AdminStates.add_amt)
+
+@dp.message(AdminStates.add_amt)
+async def s_amt(m: types.Message, state: FSMContext):
+    if not m.text.isdigit(): return await m.answer("❌ Faqat raqam kiriting:")
+    d = await state.get_data()
+    tid, amt = d["tid"], int(m.text)
+    cursor.execute("INSERT OR IGNORE INTO users VALUES (?,?,'',0)", (tid, "User"))
+    cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (amt, tid))
+    conn.commit()
+    await m.answer(f"✅ ID: <code>{tid}</code> balansiga <b>{amt:,} so'm</b> qo'shildi!", parse_mode="HTML")
+    try: await bot.send_message(tid, f"💳 Hisobingiz <b>{amt:,} so'm</b>ga to'ldirildi!", parse_mode="HTML")
+    except: pass
+    await state.clear()
+
+@dp.callback_query(F.data == "broadcast")
+async def cb_bc(c: types.CallbackQuery, state: FSMContext):
+    await c.message.answer("📢 Xabarni yuboring:")
+    await state.set_state(AdminStates.bc)
+    await c.answer()
+
+@dp.message(AdminStates.bc)
+async def s_bc(m: types.Message, state: FSMContext):
+    cursor.execute("SELECT user_id FROM users")
+    cnt = 0
+    for u in cursor.fetchall():
+        try: await m.copy_to(u[0]); cnt += 1
+        except: pass
+    await m.answer(f"✅ <b>{cnt}</b> ta foydalanuvchiga yuborildi!", parse_mode="HTML")
+    await state.clear()
+
+@dp.callback_query(F.data == "add_stars")
+async def cb_st(c: types.CallbackQuery, state: FSMContext):
+    await c.message.answer("⭐ Qo'shiladigan Stars sonini kiriting:")
+    await state.set_state(AdminStates.stars)
+    await c.answer()
+
+@dp.message(AdminStates.stars)
+async def s_st(m: types.Message, state: FSMContext):
+    if not m.text.isdigit(): return await m.answer("❌ Faqat raqam kiriting:")
+    s = int(m.text)
+    cursor.execute("UPDATE settings SET value = CAST(value AS INTEGER) + ? WHERE key='stars_stock'", (s,))
+    conn.commit()
+    await m.answer(f"✅ Zaxiraga <b>{s} Stars</b> qo'shildi!", parse_mode="HTML")
+    await state.clear()
+
+async def main():
+    app = web.Application()
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/admin", handle_index)
+    app.router.add_get("/api/init", handle_init)
+    app.router.add_get("/api/admin", handle_admin_api)
+    app.router.add_post("/api/buy", handle_buy)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 8080))).start()
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
